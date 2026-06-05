@@ -648,9 +648,76 @@ pub struct PrioQueueEntry {
     pub hint: PReg,
 }
 
+/// The set of live ranges currently allocated to a single PReg.
+///
+/// Entries are kept sorted and non-overlapping by `LiveRangeKey`. This
+/// is backed by a flat `Vec` rather than a `BTreeMap` because the hot
+/// path (`try_to_allocate_bundle_to_reg`) is forward iteration over a
+/// sub-range while scanning for overlaps; a contiguous slice walk is
+/// dramatically cheaper and more cache-friendly than the std
+/// `BTreeMap` iterator (which does per-element handle juggling). Lookup
+/// is a binary search, and insert/remove shift the tail.
+/// The trade-off is that mutations are O(log n) rather than O(1).
 #[derive(Clone, Debug)]
 pub struct LiveRangeSet {
-    pub btree: BTreeMap<LiveRangeKey, LiveRangeIndex>,
+    pub items: Vec<(LiveRangeKey, LiveRangeIndex)>,
+}
+
+impl LiveRangeSet {
+    /// Index of the first entry whose key is not ordered strictly
+    /// before `key`, i.e., the first entry `>= key` under the
+    /// overlap-aware `LiveRangeKey` ordering. Equivalent to the start
+    /// of `BTreeMap::range(key..)`.
+    #[inline(always)]
+    fn lower_bound(&self, key: &LiveRangeKey) -> usize {
+        self.items.partition_point(|(k, _)| k < key)
+    }
+
+    /// The entries starting at the first one that is `>= key`, as a
+    /// contiguous slice. Equivalent to `BTreeMap::range(key..)`.
+    #[inline(always)]
+    pub fn range_from(&self, key: LiveRangeKey) -> &[(LiveRangeKey, LiveRangeIndex)] {
+        let start = self.lower_bound(&key);
+        &self.items[start..]
+    }
+
+    /// Insert `(key, value)`, keeping the set sorted. Returns the
+    /// previous value if an entry with an equal (overlapping) key was
+    /// already present, mirroring `BTreeMap::insert`.
+    #[inline]
+    pub fn insert(&mut self, key: LiveRangeKey, value: LiveRangeIndex) -> Option<LiveRangeIndex> {
+        let idx = self.lower_bound(&key);
+        if idx < self.items.len() && self.items[idx].0 == key {
+            Some(core::mem::replace(&mut self.items[idx].1, value))
+        } else {
+            self.items.insert(idx, (key, value));
+            None
+        }
+    }
+
+    /// Remove the entry whose key equals (overlaps) `key`. Returns its
+    /// value if present, mirroring `BTreeMap::remove`.
+    #[inline]
+    pub fn remove(&mut self, key: &LiveRangeKey) -> Option<LiveRangeIndex> {
+        let idx = self.lower_bound(key);
+        if idx < self.items.len() && self.items[idx].0 == *key {
+            Some(self.items.remove(idx).1)
+        } else {
+            None
+        }
+    }
+
+    /// Whether any entry's key equals (overlaps) `key`.
+    #[inline]
+    pub fn contains_key(&self, key: &LiveRangeKey) -> bool {
+        let idx = self.lower_bound(key);
+        idx < self.items.len() && self.items[idx].0 == *key
+    }
+
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -736,9 +803,7 @@ impl PrioQueue {
 
 impl LiveRangeSet {
     pub(crate) fn new() -> Self {
-        Self {
-            btree: BTreeMap::default(),
-        }
+        Self { items: Vec::new() }
     }
 }
 

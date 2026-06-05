@@ -64,17 +64,17 @@ impl<'a, F: Function> Env<'a, F> {
         conflicts.clear();
         self.ctx.conflict_set.clear();
         let mut max_conflict_weight = 0;
-        // Traverse the BTreeMap in order by requesting the whole
-        // range spanned by the bundle and iterating over that
-        // concurrently with our ranges. Because our ranges are in
-        // order, and the BTreeMap is as well, this allows us to have
-        // an overall O(n log n) + O(b) complexity, where the PReg has
-        // n current ranges and the bundle has b ranges, rather than
-        // O(b * n log n) with the simple probe-for-each-bundle-range
-        // approach.
+        // Traverse the PReg's sorted range list in order, binary
+        // searching to the first entry spanned by the bundle and then
+        // iterating over that slice concurrently with our ranges.
+        // Because both our ranges and the PReg's are in order, this
+        // gives an overall O(n + b) walk (plus an O(log n) seek), where
+        // the PReg has n current ranges and the bundle has b ranges,
+        // rather than O(b * n log n) with the simple
+        // probe-for-each-bundle-range approach.
         //
-        // Note that the comparator function on a CodeRange tests for
-        // *overlap*, so we are checking whether the BTree contains
+        // Note that the comparator function on a LiveRangeKey tests for
+        // *overlap*, so we are checking whether the PReg list contains
         // any preg range that *overlaps* with range `range`, not
         // literally the range `range`.
         let bundle_ranges = &self.ctx.bundles[bundle].ranges;
@@ -82,17 +82,25 @@ impl<'a, F: Function> Env<'a, F> {
             from: bundle_ranges.first().unwrap().range.from,
             to: bundle_ranges.first().unwrap().range.from,
         });
-        let mut preg_range_iter = self.ctx.pregs[reg.index()]
-            .allocations
-            .btree
-            .range(from_key..)
-            .peekable();
+        // The PReg's allocated ranges, kept as a sorted, non-overlapping,
+        // contiguous slice. We walk it concurrently with the bundle's
+        // ranges using a monotonically advancing index `pos`; a slice
+        // walk avoids the per-element cost of the std BTreeMap iterator
+        // and is far more cache-friendly.
+        let preg_items = self.ctx.pregs[reg.index()].allocations.items.as_slice();
         trace!(
             "alloc map for {:?} in range {:?}..: {:?}",
             reg,
             from_key,
-            self.ctx.pregs[reg.index()].allocations.btree
+            preg_items
         );
+        // A binary-search re-seek costs ~O(log n), so we only fall back
+        // to one once we would otherwise step over more than that many
+        // entries. Scaling the threshold with the slice size (~log2(n))
+        // keeps the common small case stepping cheaply while bounding
+        // the worst-case skip work on a densely populated PReg.
+        let reseek_threshold = (usize::BITS - preg_items.len().max(1).leading_zeros()) as usize;
+        let mut pos = preg_items.partition_point(|(k, _)| *k < from_key);
         let mut first_conflict: Option<ProgPoint> = None;
         let mut last_conflict_bundle: Option<LiveBundleIndex> = None;
 
@@ -102,62 +110,57 @@ impl<'a, F: Function> Env<'a, F> {
 
             let mut skips = 0;
             'alloc: loop {
-                trace!("  -> PReg range {:?}", preg_range_iter.peek());
+                // If there are no more PReg allocations, we're done!
+                let (cur_key, cur_range) = match preg_items.get(pos) {
+                    None => {
+                        trace!(" -> no more PReg allocations; so no conflict possible!");
+                        break 'ranges;
+                    }
+                    Some(&(k, v)) => (k, v),
+                };
+                trace!("  -> PReg range {:?}", (cur_key, cur_range));
 
-                // Advance our BTree traversal until it is >= this bundle
-                // range (i.e., skip PReg allocations in the BTree that
-                // are completely before this bundle range).
-
-                if preg_range_iter.peek().is_some() && *preg_range_iter.peek().unwrap().0 < key {
-                    trace!(
-                        "Skipping PReg range {:?}",
-                        preg_range_iter.peek().unwrap().0
-                    );
-                    preg_range_iter.next();
+                // Advance our traversal until it is >= this bundle range
+                // (i.e., skip PReg allocations that are completely before
+                // this bundle range).
+                if cur_key < key {
+                    trace!("Skipping PReg range {:?}", cur_key);
+                    pos += 1;
                     skips += 1;
-                    if skips >= 16 {
+                    if skips >= reseek_threshold {
                         let from_pos = entry.range.from;
                         let from_key = LiveRangeKey::from_range(&CodeRange {
                             from: from_pos,
                             to: from_pos,
                         });
-                        preg_range_iter = self.ctx.pregs[reg.index()]
-                            .allocations
-                            .btree
-                            .range(from_key..)
-                            .peekable();
+                        pos += preg_items[pos..].partition_point(|(k, _)| *k < from_key);
                         skips = 0;
                     }
                     continue 'alloc;
                 }
                 skips = 0;
 
-                // If there are no more PReg allocations, we're done!
-                if preg_range_iter.peek().is_none() {
-                    trace!(" -> no more PReg allocations; so no conflict possible!");
-                    break 'ranges;
-                }
-
                 // If the current PReg range is beyond this range, there is no conflict; continue.
-                if *preg_range_iter.peek().unwrap().0 > key {
+                if cur_key > key {
                     trace!(
                         " -> next PReg allocation is at {:?}; moving to next VReg range",
-                        preg_range_iter.peek().unwrap().0
+                        cur_key
                     );
                     break 'alloc;
                 }
 
                 // Otherwise, there is a conflict.
-                let preg_key = *preg_range_iter.peek().unwrap().0;
+                let preg_key = cur_key;
                 debug_assert_eq!(preg_key, key); // Assert that this range overlaps.
-                let preg_range = preg_range_iter.next().unwrap().1;
+                let preg_range = cur_range;
+                pos += 1;
 
                 trace!(" -> btree contains range {:?} that overlaps", preg_range);
                 if preg_range.is_valid() {
-                    trace!("   -> from vreg {:?}", self.ctx.ranges[*preg_range].vreg);
+                    trace!("   -> from vreg {:?}", self.ctx.ranges[preg_range].vreg);
                     // range from an allocated bundle: find the bundle and add to
                     // conflicts list.
-                    let conflict_bundle = self.ctx.ranges[*preg_range].bundle;
+                    let conflict_bundle = self.ctx.ranges[preg_range].bundle;
                     trace!("   -> conflict bundle {:?}", conflict_bundle);
                     // Adjacent preg ranges very often belong to the same
                     // bundle; skip the dedup-set lookup on repeats.
@@ -200,7 +203,7 @@ impl<'a, F: Function> Env<'a, F> {
             return AllocRegResult::Conflict(conflicts, first_conflict.unwrap());
         }
 
-        // We can allocate! Add our ranges to the preg's BTree.
+        // We can allocate! Add our ranges to the preg's allocation set.
         let preg = PReg::from_index(reg.index());
         trace!("  -> bundle {:?} assigned to preg {:?}", bundle, preg);
         self.ctx.bundles[bundle].allocation = Allocation::reg(preg);
@@ -208,7 +211,6 @@ impl<'a, F: Function> Env<'a, F> {
             let key = LiveRangeKey::from_range(&entry.range);
             let res = self.ctx.pregs[reg.index()]
                 .allocations
-                .btree
                 .insert(key, entry.index);
 
             // We disallow LR overlap within bundles, so this should never be possible.
@@ -240,7 +242,6 @@ impl<'a, F: Function> Env<'a, F> {
             trace!(" -> removing LR {:?} from reg {:?}", entry.index, preg_idx);
             self.ctx.pregs[preg_idx.index()]
                 .allocations
-                .btree
                 .remove(&LiveRangeKey::from_range(&entry.range));
         }
         let prio = self.ctx.bundles[bundle].prio;
@@ -1236,8 +1237,7 @@ impl<'a, F: Function> Env<'a, F> {
                         });
                         for (key, lr) in self.ctx.pregs[preg.index()]
                             .allocations
-                            .btree
-                            .range(start..)
+                            .range_from(start)
                         {
                             let preg_range = key.to_range();
                             if preg_range.to <= range.from {
